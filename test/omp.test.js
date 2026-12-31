@@ -9,29 +9,32 @@ import { createInterface } from 'node:readline';
 const root = resolve(import.meta.dirname,'..');
 const turnflow = process.env.TURNFLOW_TEST_DIR;
 const installed = process.env.COLLAB_TEST_INSTALLED;
-async function launch(t,dir,name) {
+async function launch(t,dir,name,resume) {
   const home = join(dir,name), cwd = join(dir,'work');
-  await mkdir(home);
+  await mkdir(home,{recursive:true});
   const env = {};
   for (const k of ['Path','PATH','PATHEXT','WINDIR','SystemRoot','COMSPEC','TEMP','TMP']) if (process.env[k]) env[k] = process.env[k];
-  Object.assign(env,{HOME:home,USERPROFILE:home,APPDATA:home,LOCALAPPDATA:home,PI_CONFIG_DIR:join(home,'.omp'),
+  Object.assign(env,{HOME:home,USERPROFILE:home,APPDATA:home,LOCALAPPDATA:home,PI_CONFIG_DIR:'.omp',
     PI_CODING_AGENT_DIR:join(home,'.omp','agent'),OMP_PROFILE:'default',PI_NO_TITLE:'1',NO_COLOR:'1'});
   const child = spawn('omp',['--mode','rpc','--offline','--no-extensions','-e',installed || root,
     ...(turnflow ? ['-e',turnflow] : []),'-e',join(root,'test','fixture.js'),'--no-skills','--no-context-files','--no-rules','--no-lsp',
     '--no-title','--thinking','off','--tools','collab,write','--config',join(dir,'config.yml'),'--model','collab-test/before','--smol','collab-test/before',
-    '--system-prompt','Local test'],{env,cwd,windowsHide:true,stdio:'pipe'});
+    '--system-prompt','Local test',...(resume ? ['--resume',resume] : [])],{env,cwd,windowsHide:true,stdio:'pipe'});
   const frames = [], listeners = new Set();
   let n = 0, stderr = '';
   const done = new Promise(r=>child.on('close',r));
   child.stderr.on('data',b=>stderr+=b);
-  t.after(async()=>{
+  let closed;
+  const close = ()=> closed ??= shutdown();
+  t.after(close);
+  async function shutdown() {
     child.stdin.end();
     const timer = setTimeout(()=>child.kill(),4000);
     const code = await done; clearTimeout(timer);
     console.log(`OMP ${name} pid=${child.pid} exit=${code}`);
     assert.equal(code,0,stderr);
     assert.deepEqual(frames.filter(f=>f.type==='extension_error'),[]);
-  });
+  }
   createInterface({input:child.stdout}).on('line',line=>{
     const f=JSON.parse(line); frames.push(f);
     for (const listener of listeners) listener(f);
@@ -77,7 +80,15 @@ async function launch(t,dir,name) {
   await cmd('set_auto_retry',{enabled:false});
   await cmd('set_auto_compaction',{enabled:false});
   await cmd('set_cache_warming',{mode:'off'});
-  return {wait,cmd,info,say,call,frames};
+  async function reopen() {
+    const before = await cmd('get_state');
+    assert.ok(before.sessionFile);
+    await close();
+    const next = await launch(t,dir,name,before.sessionFile);
+    assert.equal((await next.cmd('get_state')).sessionId,before.sessionId);
+    return next;
+  }
+  return {wait,cmd,info,say,call,frames,close,reopen};
 }
 const reply = f=>f.type==='message_end' && f.message?.role==='assistant' && f.message.content?.[0]?.text?.includes('review:');
 async function pair(t) {
@@ -102,7 +113,8 @@ async function pair(t) {
   const active = await a.info();
   assert.ok(active.team && active.team===(await b.info()).team);
   assert.equal((await a.info('inbox'))[0].text,'review:before:check-1');
-  return {a,b,review,active,cwd:join(dir,'work')};
+  const restore = (name,file)=>launch(scope,dir,name,file);
+  return {a,b,review,active,cwd:join(dir,'work'),restore};
 }
 
 test('real OMP: recruit, switch model, preserve claims, receive second review, revoke and rejoin', async t=>{
@@ -162,12 +174,53 @@ test('real OMP: ordinary session switch cannot receive previous mail',async t=>{
   await b.cmd('switch_session',{sessionPath:previous.sessionFile});
   assert.equal((await b.cmd('get_state')).sessionId,previous.sessionId);
   const restored = await b.info();
-  assert.notEqual(restored.self,review.to);
-  assert.equal(restored.team,null);
+  assert.equal(restored.self,review.to);
+  assert.equal(restored.team,(await a.info()).team);
   assert.equal(restored.availableForInvite,false);
   assert.deepEqual((await a.info()).available,[]);
-  await b.info('join');
-  assert.equal((await a.info()).available[0].id,restored.self);
+  assert.equal((await b.info('inbox'))[0].text,'check-1');
+  await b.info('leave');
+  const reopened = await b.reopen();
+  assert.equal((await reopened.info()).team,null);
+  assert.deepEqual(await reopened.info('inbox'),[]);
+  assert.deepEqual((await a.info()).available,[]);
+  await reopened.info('join');
+  assert.equal((await a.info()).available[0].id,(await reopened.info()).self);
+});
+
+test('both processes exit: offline mail wakes only the original member after --resume',async t=>{
+  const {a,b,review,active,restore}=await pair(t);
+  await a.call({action:'claim',path:'design'});
+  const worker = await b.cmd('get_state');
+  await b.close();
+  assert.equal((await a.info()).members.find(m=>m.id===review.to).online,0);
+  const sent = await a.call({...review,action:'send',text:'offline',key:'unread'});
+  assert.equal(sent.state,'queued');
+  const leader = await a.cmd('get_state');
+  await a.close();
+  const nextB = await restore('b',worker.sessionFile);
+  const outgoing = await nextB.wait(f=>f.type==='tool_execution_end' && f.toolName==='collab' && f.result?.details?.state==='queued');
+  await nextB.wait(f=>f.type==='agent_end',nextB.frames.indexOf(outgoing));
+  const team = await nextB.info();
+  assert.equal(team.self,review.to);
+  assert.equal(team.team,active.team);
+  assert.equal(team.members.find(m=>m.id===active.self).online,0);
+  assert.equal(team.members.find(m=>m.id===team.self).role,'architecture');
+  assert.deepEqual(team.claims,[{owner:active.self,path:'design'}]);
+  assert.equal(team.unfinished,2);
+  assert.equal(team.availableForInvite,false);
+  await nextB.say('continue our work');
+  assert.equal((await nextB.info()).team,active.team);
+  const nextA=await restore('a',leader.sessionFile);
+  await nextA.wait(f=>reply(f) && f.message.content[0].text.includes('review:before:offline'));
+  assert.equal((await nextA.info()).self,active.self);
+  const replies=(await nextA.info('inbox')).filter(m=>m.reply===sent.id);
+  assert.deepEqual(replies.map(m=>m.text),['review:before:offline']);
+  await nextB.call({action:'ack',id:sent.id});
+  const last=await nextB.reopen();
+  assert.equal((await last.info()).unfinished,1);
+  assert.equal((await last.info('inbox')).find(m=>m.id===sent.id).state,'handled');
+  assert.equal((await nextA.info('outbox')).find(m=>m.id===sent.id).state,'handled');
 });
 
 for (const reason of ['hit-cap','/turnflow rescue new']) test(`real Turnflow: ${reason}`,{skip:!turnflow},async t=>{
@@ -182,6 +235,17 @@ for (const reason of ['hit-cap','/turnflow rescue new']) test(`real Turnflow: ${
   assert.equal(state.self,active.self); assert.equal(state.team,active.team);
   assert.deepEqual(state.claims,[{path:'maps',owner:active.self}]);
   assert.equal(state.reviewRequired,reason.includes('rescue'));
+  const target = await a.cmd('get_state');
+  await a.cmd('switch_session',{sessionPath:before.sessionFile});
+  const old = await a.info();
+  assert.notEqual(old.self,active.self);
+  assert.equal(old.team,null);
+  assert.equal(old.availableForInvite,false);
+  assert.deepEqual(await a.info('inbox'),[]);
+  await a.cmd('switch_session',{sessionPath:target.sessionFile});
+  const back = await a.info();
+  assert.equal(back.self,active.self);
+  assert.equal(back.reviewRequired,state.reviewRequired);
   if (state.reviewRequired) await a.info('resume');
   assert.equal((await a.info('inbox'))[0].text,'review:before:check-1');
   assert.deepEqual((await b.info()).available,[]);

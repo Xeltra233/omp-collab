@@ -1,6 +1,6 @@
 {
   "name": "omp-collab",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Local teams, directed mail and Turnflow handoff for independent OMP sessions",
   "type": "module",
   "files": ["index.js", "board.js"],

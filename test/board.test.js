@@ -10,8 +10,8 @@ function workspace() {
   roots.push(root);
   return root;
 }
-function connect(dir, fresh = false) {
-  const b = new Board(dir, crypto.randomUUID(), 'model', fresh);
+function connect(dir, fresh = false, sid = crypto.randomUUID(), stamp = '') {
+  const b = new Board(dir, sid, 'model', fresh, stamp);
   clients.push(b);
   return b;
 }
@@ -98,19 +98,91 @@ test('team members can coordinate directly; claim conflicts are path-aware and r
   expect(d.team().available).toEqual([]);
 });
 
-test('leader expiry revokes the team and claims instead of leaving an orphan', () => {
+test('offline membership survives a cold restart; only explicit end releases its work', () => {
   const root = workspace(), a = connect(root), b = connect(root,true);
-  invite(a,b.id);
+  const initial = invite(a,b.id);
+  const team = a.team().team;
+  b.act({action:'role',text:'map designer'});
   b.act({action:'claim',path:'maps'});
-  a.run('UPDATE peers SET alive=0 WHERE id=?',a.id);
-  b.beat('after');
-  expect(b.team().team).toBeNull();
-  expect(b.team().availableForInvite).toBe(false);
-  expect(b.inbox()).toEqual([]);
+  b.act({action:'inbox'});
+  b.close();
+  expect(a.team().members.find(m=>m.id===b.id).online).toBe(0);
+  expect(()=>a.act({action:'claim',path:'maps/a'})).toThrow(/冲突/);
+  const mail = send(a,b.id,'new map',{key:'map-2'});
+  a.close();
+  const worker = connect(root,false,b.sid), leader = connect(root,false,a.sid);
+  expect(worker.id).toBe(b.id);
+  expect(leader.team().team).toBe(team);
+  expect(worker.team().leader).toBe(a.id);
+  expect(worker.team().members.find(m=>m.id===b.id).role).toBe('map designer');
+  expect(worker.team().claims).toEqual([{owner:b.id,path:'maps'}]);
+  expect(worker.team().unfinished).toBe(2);
+  expect(worker.pending()).toBe(mail.id);
+  expect(worker.act({action:'inbox'}).map(m=>m.id)).toEqual([initial.id,mail.id]);
+  expect(worker.pending()).toBeUndefined();
+  worker.act({action:'ack',id:mail.id});
+  worker.close();
+  expect(leader.act({action:'outbox'}).find(m=>m.id===mail.id).state).toBe('handled');
+  leader.act({action:'end'});
+  const retired = connect(root,false,b.sid);
+  expect(retired.team().team).toBeNull();
+  expect(retired.inbox()).toEqual([]);
+  retired.join(); invite(leader,retired.id);
+  expect(leader.act({action:'claim',path:'maps'})).toEqual([{owner:a.id,path:'maps'}]);
+});
+
+test('duplicate opens, changed headers and superseded sessions cannot take over',()=>{
+  const dir=workspace(), a=connect(dir), b=connect(dir,true,'old','first');
+  invite(a,b.id);
+  expect(()=>connect(dir,false,'old','first')).toThrow(/已打开/);
+  b.pause(); b.resume('new','second',true);
+  const old=connect(dir,false,'old','first');
+  expect(old.team().team).toBeNull();
+  expect(old.inbox()).toEqual([]);
+  b.close();
+  expect(()=>connect(dir,false,'new','wrong')).toThrow(/不匹配/);
+  const restored=connect(dir,false,'new','second');
+  expect(restored.id).toBe(b.id);
+  expect(restored.team().reviewRequired).toBe(true);
+  restored.leave(); restored.close();
+  expect(connect(dir,false,'new','second').team().team).toBeNull();
   expect(()=>send(a,b.id)).toThrow();
-  const c = connect(root);
-  b.join(); invite(c,b.id);
-  expect(c.act({action:'claim',path:'maps'})).toEqual([{owner:c.id,path:'maps'}]);
+});
+
+test('expired connection loses its lease, not its team; stale close cannot evict successor',()=>{
+  const dir=workspace(), a=connect(dir), b=connect(dir,true);
+  invite(a,b.id);
+  a.run('UPDATE peers SET alive=1 WHERE id=?',a.id);
+  b.beat('after');
+  expect(b.team().members.find(m=>m.id===a.id).online).toBe(0);
+  const next=connect(dir,false,a.sid);
+  expect(next.id).toBe(a.id);
+  expect(()=>a.leave()).toThrow();
+  expect(()=>a.beat('before')).toThrow();
+  a.close();
+  expect(send(next,b.id).state).toBe('queued');
+});
+
+test('an unclean exit can be recovered without waiting for a heartbeat', async()=>{
+  const dir=workspace(), worker=connect(dir,true);
+  const code=`import { Board } from './board.js';
+    const leader = new Board(process.env.BOARD,'crashed','model',false);
+    (${invite.toString()})(leader,process.env.WORKER);`;
+  const child=Bun.spawn([process.execPath,'-e',code],{cwd:join(import.meta.dir,'..'),
+    env:{...process.env,BOARD:dir,WORKER:worker.id},stderr:'inherit'});
+  expect(await child.exited).toBe(0);
+  const next=connect(dir,false,'crashed');
+  expect(next.id).toBe(worker.team().leader);
+  expect(next.team().team).toBe(worker.team().team);
+});
+
+test('unsaved sessions leave no permanent claims',()=>{
+  const dir=workspace(), a=connect(dir,false,'temp',null), b=connect(dir,true);
+  invite(a,b.id);
+  a.act({action:'claim',path:'temp'});
+  a.close();
+  expect(b.team().team).toBeNull();
+  expect(connect(dir,false,'temp',null).team().claims).toEqual([]);
 });
 
 test('bursts drain oldest first, message keys do not hide later work',()=>{
@@ -121,6 +193,11 @@ test('bursts drain oldest first, message keys do not hide later work',()=>{
   expect(b.pending()).toBeDefined();
   expect(b.act({action:'inbox'}).some(m=>m.text==='19')).toBe(true);
   expect(b.pending()).toBeUndefined();
+  b.close();
+  const returned=connect(root,false,b.sid);
+  expect(returned.team().unfinished).toBe(20);
+  expect(returned.act({action:'inbox',page:2})[0].id).toBe(first.id);
+  expect(returned.pending()).toBeUndefined();
 });
 
 test('refuse a redirected database directory', () => {
