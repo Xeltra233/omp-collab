@@ -1,0 +1,9 @@
+{
+  "name": "omp-collab",
+  "version": "0.1.0",
+  "description": "Local teams, directed mail and Turnflow handoff for independent OMP sessions",
+  "type": "module",
+  "files": ["index.js", "board.js"],
+  "omp": { "extensions": ["./index.js"] },
+  "scripts": { "test": "bun test test/board.test.js && node --test test/omp.test.js" }
+}
