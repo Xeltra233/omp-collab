@@ -117,6 +117,22 @@ async function pair(t) {
   return {a,b,review,active,cwd:join(dir,'work'),restore};
 }
 
+test('bare /localteam explains arguments without changing membership or opening mail',async t=>{
+  const {a}=await pair(t);
+  const before=await a.info();
+  const start=a.frames.length;
+  await a.cmd('prompt',{message:'/localteam'});
+  const notice=await a.wait(f=>f.method==='notify' && f.message.includes('/localteam'),start);
+  for (const pattern of [/team\s+查看队友/, /join\s+.*接受邀请/, /leave\s+.*解散团队/,
+    /private\s+.*暂停协作/, /inbox .*收到/, /outbox .*回执/, /resume\s+.*恢复执行/, /\/localteam inbox 2/]) {
+    assert.match(notice.message,pattern);
+  }
+  const after=await a.info('team');
+  assert.equal(after.team,before.team);
+  assert.equal(after.unfinished,before.unfinished);
+  assert.equal(a.frames.slice(start).some(f=>f.type==='agent_start'),false);
+});
+
 test('real OMP: recruit, switch model, preserve claims, receive second review, revoke and rejoin', async t=>{
   const {a,b,review,active}=await pair(t);
   await a.call({action:'claim',path:'src'});

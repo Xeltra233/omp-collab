@@ -38,6 +38,18 @@ function transferKind(m) {
   } catch (e) { if (!(e instanceof SyntaxError)) throw e; }
 }
 
+const help = [
+  '本地协作 · /localteam 参数',
+  'team          查看队友、在线状态、文件分工和可邀请的会话',
+  'join          允许本会话接受邀请，不会立即加入团队',
+  'leave         退出团队；发起人退出会解散团队',
+  'private       执行 leave 并暂停协作，用 join 重新开启',
+  'inbox [页码]  查看收到的消息',
+  'outbox [页码] 查看发出的消息和回执',
+  'resume        核对轻量救援的交接内容后恢复执行',
+  '默认第 1 页。例如：/localteam inbox 2',
+].join('\n');
+
 function displayTeam(view) {
   if (Array.isArray(view)) return view.map(m=>`${m.thread} · ${m.kind} · ${m.state}\n${m.sender} → ${m.recipient}：${m.text}`).join('\n') || '暂无消息';
   const status = view.private ? '私密' : view.reviewRequired ? '待核对 · /localteam resume' :
@@ -190,12 +202,14 @@ export default function collab(pi) {
     }
   });
   pi.registerCommand('localteam',{
-    description:'本地协作：team | join | leave | private | inbox | outbox | resume',
+    description:'本地协作：直接输入 /localteam 查看参数说明',
     async handler(args,ctx) {
       if (!main(ctx)) return ctx.ui.notify('仅支持 OMP 主会话','warning');
       const input = args.trim();
+      if (!input || input === 'help') return ctx.ui.notify(help,'info');
       const mailbox = /^(inbox|outbox)(?:\s+(\d+))?$/.exec(input);
-      const action = mailbox?.[1] || input || 'team';
+      if (!mailbox && !['team','join','leave','private','resume'].includes(input)) return ctx.ui.notify(help,'warning');
+      const action = mailbox?.[1] || input;
       if (switching || (!board && action === 'join')) open(ctx,false);
       if (!current(ctx)) return ctx.ui.notify('本会话未启用协作','warning');
       try {
@@ -203,7 +217,6 @@ export default function collab(pi) {
         else if (action === 'leave' || action === 'private') {
           board.leave(); disabled = action === 'private'; rescue = standby = false;
         } else if (action === 'resume') { board.reviewed(); rescue = false; }
-        else if (!['team','inbox','outbox'].includes(action)) return ctx.ui.notify('用法：/localteam team | join | leave | private | inbox | outbox | resume','warning');
         board.beat(label(ctx));
         const view = mailbox ? board.inbox(action === 'outbox',Number(mailbox[2] ?? 1)) : {...board.team(),private:!!disabled,reviewRequired:!!rescue};
         ctx.ui.notify('Collab '+(ctx.mode === 'rpc' ? JSON.stringify(view) : displayTeam(view)),'info');
